@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { processJsonToGraph } from '../graph-layout';
+import { formatValue, processJsonToGraph } from '../graph-layout';
+import { LosslessNumber, parseLossless } from '../lossless-json';
 
 describe('processJsonToGraph', () => {
   it('작은 JSON은 모든 노드와 간선을 만들어야 함', () => {
@@ -24,5 +25,31 @@ describe('processJsonToGraph', () => {
     const { nodes, truncated } = processJsonToGraph([1, 2], 3);
     expect(nodes).toHaveLength(3);
     expect(truncated).toBe(false);
+  });
+});
+
+describe('processJsonToGraph: 숫자 원문 라벨', () => {
+  it('parseLossless 값의 숫자 리프는 원문으로 표시해야 함', () => {
+    const data = parseLossless('{"id":9223372036854775807,"n":[-0,1.0,1e400],"s":"x","o":{}}');
+    const { nodes } = processJsonToGraph(data);
+    const labels = nodes.map((n) => n.data.label);
+    expect(labels).toEqual([
+      'root (Object)',
+      'id: 9223372036854775807',
+      'n (Array [3])',
+      '[0]: -0',
+      '[1]: 1.0',
+      '[2]: 1e400',
+      's: x',
+      'o (Object)',
+    ]);
+    expect(nodes[1].data).toMatchObject({ type: 'number', isPrimitive: true });
+    expect(nodes[1].data.value).toBe('9223372036854775807');
+  });
+
+  it('formatValue', () => {
+    expect(formatValue(new LosslessNumber('1E2'))).toBe('1E2');
+    expect(formatValue(1.5)).toBe('1.5');
+    expect(formatValue(null)).toBe('null');
   });
 });
