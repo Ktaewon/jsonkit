@@ -1,4 +1,5 @@
 import jsonlint from 'jsonlint-mod';
+import { formatJson } from './beautify';
 
 export interface ValidationResult {
   isValid: boolean;
@@ -14,11 +15,12 @@ export function validateJson(input: string): ValidationResult {
     return { isValid: true };
   }
   try {
-    const parsed = jsonlint.parse(input);
-    return {
-      isValid: true,
-      formatted: JSON.stringify(parsed, null, 2),
-    };
+    // jsonlint only decides validity (and gives line numbers on errors); its parsed value has
+    // JS Numbers, so `formatted` is built from the source text to keep 9223372036854775807,
+    // 1e400, -0, 1.0, é ... exactly as written.
+    jsonlint.parse(input);
+    const formatted = formatJson(input, 2);
+    return formatted.success ? { isValid: true, formatted: formatted.result } : { isValid: true };
   } catch (e: unknown) {
     // Determine line number from error message if possible
     // jsonlint-mod usually provides a message like "Parse error on line 1: ..."
