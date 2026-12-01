@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { EOL } from 'node:os';
 import {
   jsonToYaml,
   yamlToJson,
@@ -12,6 +13,8 @@ import {
   getConversionPair,
   parseConversionPair,
   isConversionPair,
+  yamlFloatToJson,
+  yamlIntToJson,
 } from '../converter';
 
 describe('JSON to YAML', () => {
@@ -176,5 +179,74 @@ describe('Conversion pairs', () => {
       expect(result.success, value).toBe(true);
       expect(result.result.length, value).toBeGreaterThan(0);
     }
+  });
+});
+
+describe('숫자 원문 보존', () => {
+  const big = '9223372036854775807';
+
+  it('JSON -> YAML 은 숫자를 원문 그대로 plain scalar 로 써야 함', () => {
+    const result = jsonToYaml(
+      `{"id":${big},"nums":[1e400,-0,1.0,1E2,1.2300,0.1000000000000000055,9007199254740993]}`
+    );
+    expect(result.result).toBe(
+      [
+        `id: ${big}`,
+        'nums:',
+        '  - 1e400',
+        '  - -0',
+        '  - 1.0',
+        '  - 1E2',
+        '  - 1.2300',
+        '  - 0.1000000000000000055',
+        '  - 9007199254740993',
+        '',
+      ].join('\n')
+    );
+    // still numbers (not quoted strings) for a YAML reader
+    expect(yamlToJson(result.result).result).toContain(`"id": ${big}`);
+  });
+
+  it('JSON -> XML 은 텍스트/속성에 원문을 써야 함', () => {
+    const result = jsonToXml(`{"r":{"_attributes":{"id":${big}},"v":1.0,"w":[1e400,-0]}}`);
+    expect(result.result).toBe(`<r id="${big}">\n  <v>1.0</v>\n  <w>1e400</w>\n  <w>-0</w>\n</r>`);
+  });
+
+  it('JSON -> CSV 는 셀에 원문을 써야 함 (중첩 값 포함)', () => {
+    const result = jsonToCsv(`[{"id":${big},"x":1.0,"o":{"n":1E2}},{"id":-0,"x":1e400}]`);
+    expect(result.result).toBe(
+      `"id","x","o"\n${big},1.0,"{""n"":1E2}"\n-0,1e400,`.replace(/\n/g, EOL)
+    );
+  });
+
+  it('YAML -> JSON 은 JSON 으로 유효한 숫자 원문을 유지해야 함', () => {
+    const result = yamlToJson(`id: ${big}\nn: [1.0, 1E2, -0, 1e400, 9007199254740993, 1.2300]\n`);
+    expect(result.result).toBe(
+      `{\n  "id": ${big},\n  "n": [\n    1.0,\n    1E2,\n    -0,\n    1e400,\n    9007199254740993,\n    1.2300\n  ]\n}`
+    );
+  });
+
+  it('YAML 전용 숫자 표기는 double 을 거치지 않고 JSON 으로 바꿔야 함', () => {
+    expect(yamlIntToJson('0x7FFFFFFFFFFFFFFF')).toBe(big);
+    expect(yamlIntToJson('-0b11')).toBe('-3');
+    expect(yamlIntToJson('0o17')).toBe('15');
+    expect(yamlIntToJson('1_000')).toBe('1000');
+    expect(yamlIntToJson('+5')).toBe('5');
+    expect(yamlIntToJson('007')).toBe('7');
+    expect(yamlFloatToJson('.5')).toBe('0.5');
+    expect(yamlFloatToJson('+1.')).toBe('1.0');
+    expect(yamlFloatToJson('1_000.000_1e3')).toBe('1000.0001e3');
+    expect(yamlFloatToJson('.inf')).toBeNull();
+    expect(yamlFloatToJson('.nan')).toBeNull();
+    expect(yamlToJson('[0x7FFFFFFFFFFFFFFF, .inf, "12"]').result).toBe(
+      `[\n  ${big},\n  null,\n  "12"\n]`
+    );
+  });
+
+  it('XML -> JSON, CSV -> JSON 은 숫자를 문자열로 원문 그대로 둠', () => {
+    expect(JSON.parse(xmlToJson(`<r><id>${big}</id><v>1.0</v></r>`).result)).toEqual({
+      r: { id: { _text: big }, v: { _text: '1.0' } },
+    });
+    expect(JSON.parse(csvToJson(`id,v\n${big},1.0\n`).result)).toEqual([{ id: big, v: '1.0' }]);
   });
 });

@@ -14,6 +14,7 @@ import { useLocalStorage } from '@/hooks/use-local-storage';
 import { useTrackToolUse } from '@/hooks/use-track-tool-use';
 import { getSizeBucket } from '@/lib/analytics';
 import { getLayoutedElements, MAX_GRAPH_NODES, processJsonToGraph } from '@/lib/json/graph-layout';
+import { parseLossless } from '@/lib/json/lossless-json';
 
 const GraphCanvas = dynamic(() => import('@/components/graph/GraphCanvas'), {
   ssr: false,
@@ -74,7 +75,8 @@ export default function GraphPage() {
       }
 
       try {
-        const parsed = JSON.parse(input);
+        // numbers keep their source text so node labels show 9223372036854775807, 1.0, ...
+        const parsed = parseLossless(input);
         const graph = processJsonToGraph(parsed);
         const layouted = await getLayoutedElements(graph.nodes, graph.edges, { direction });
         if (cancelled) return;

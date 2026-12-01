@@ -4,6 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { ChevronRight, ChevronDown, Copy, Check } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard';
+import { isLosslessNumber } from '@/lib/json/lossless-json';
 
 interface JsonTreeViewProps {
   data: unknown;
@@ -11,8 +12,10 @@ interface JsonTreeViewProps {
   path?: string;
 }
 
-const getType = (value: unknown) => {
+/** Exported for tests. A LosslessNumber (from parseLossless) is a number, not an object. */
+export const getType = (value: unknown) => {
   if (value === null) return 'null';
+  if (isLosslessNumber(value)) return 'number';
   if (Array.isArray(value)) return 'array';
   return typeof value;
 };
@@ -23,7 +26,8 @@ const ValueDisplay = ({ value, type }: { value: unknown; type: string }) => {
       <span className="text-green-600 dark:text-green-400">&quot;{value as string}&quot;</span>
     );
   if (type === 'number')
-    return <span className="text-blue-600 dark:text-blue-400">{value as number}</span>;
+    // String() of a LosslessNumber is its source text; of a plain number, its JS form
+    return <span className="text-blue-600 dark:text-blue-400">{String(value)}</span>;
   if (type === 'boolean')
     return <span className="text-purple-600 dark:text-purple-400">{String(value)}</span>;
   if (type === 'null') return <span className="text-gray-500">null</span>;

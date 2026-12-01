@@ -1,5 +1,6 @@
 import type { ElkNode } from 'elkjs/lib/elk.bundled';
 import type { Node, Edge } from '@xyflow/react';
+import { isLosslessNumber } from './lossless-json';
 
 /**
  * Upper bound on rendered nodes. ELK layout and React Flow both slow down sharply beyond
@@ -42,13 +43,19 @@ const getColorForType = (type: string) => {
   }
 };
 
-const formatValue = (value: unknown): string => {
+/** Label text for a leaf; LosslessNumbers (from parseLossless) show their source text. */
+export const formatValue = (value: unknown): string => {
   if (value === null) return 'null';
+  if (isLosslessNumber(value)) return value.raw;
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   if (typeof value === 'object') return Array.isArray(value) ? 'Array' : 'Object';
   return String(value);
 };
 
+/**
+ * Builds graph nodes from a parsed value. Pass parseLossless() output so numeric leaves are
+ * labelled with their source text; plain JSON.parse values still work.
+ */
 export function processJsonToGraph(
   data: unknown,
   maxNodes: number = MAX_GRAPH_NODES
@@ -66,7 +73,13 @@ export function processJsonToGraph(
     }
     const currentId = `n-${nodeIdCounter++}`;
     const type =
-      currentData === null ? 'null' : Array.isArray(currentData) ? 'array' : typeof currentData;
+      currentData === null
+        ? 'null'
+        : Array.isArray(currentData)
+          ? 'array'
+          : isLosslessNumber(currentData)
+            ? 'number'
+            : typeof currentData;
     const isPrimitive = type !== 'object' && type !== 'array';
 
     // Create Node

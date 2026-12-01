@@ -9,6 +9,7 @@ import { Network, Trash2, ArrowRight } from 'lucide-react';
 import { useLocalStorage } from '@/hooks/use-local-storage';
 import { useTrackToolUse } from '@/hooks/use-track-tool-use';
 import { getSizeBucket } from '@/lib/analytics';
+import { parseJsonForView } from '@/lib/json/lossless-json';
 
 const DEFAULT_JSON =
   '{\n  "demo": "Try pasting some JSON here!",\n  "features": ["Tree View", "Copy Path", "Expand/Collapse"]\n}';
@@ -21,17 +22,8 @@ export default function ViewerPage() {
   // For now, keep it simple.
   const [input, setInput] = useLocalStorage<string>('jsonkit-viewer-input', DEFAULT_JSON);
 
-  const { parsedData, error } = useMemo(() => {
-    if (!input.trim()) {
-      return { parsedData: null, error: null };
-    }
-    try {
-      const parsed = JSON.parse(input);
-      return { parsedData: parsed, error: null };
-    } catch {
-      return { parsedData: null, error: 'Invalid JSON' }; // Hardcoded or translated? "Invalid JSON" can be t('Beautify.invalidJson') or similar
-    }
-  }, [input]);
+  // numbers keep their source text (9223372036854775807, 1.0, -0, 1e400) in the tree
+  const { data: parsedData, error } = useMemo(() => parseJsonForView(input), [input]);
 
   useTrackToolUse(input, {
     tool: 'viewer',
