@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { formatJson, getJsonErrorLocation, minifyAndEscapeJson, minifyJson } from '../beautify';
+import {
+  canUseNativeRoundTrip,
+  formatJson,
+  getJsonErrorLocation,
+  minifyAndEscapeJson,
+  minifyJson,
+} from '../beautify';
 
 describe('formatJson', () => {
   it('빈 문자열을 처리해야 함', () => {
@@ -280,5 +286,166 @@ describe('숫자/문자열 원문 보존', () => {
     }
     expect(result.error).toBe(expected);
     expect(getJsonErrorLocation(input, result.error!)?.line).toBe(3);
+  });
+});
+
+describe('canUseNativeRoundTrip (JSON.parse + JSON.stringify 빠른 경로 판정)', () => {
+  const safe = [
+    '{"id":1,"name":"item1","tags":["a","b"],"n":{"x":1.5}}',
+    '[0,-1,9007199254740991,-9007199254740991,0.5,-0.25,123.456,0.000001]',
+    '{"s":"line\\nbreak \\"q\\" back\\\\slash \\t\\b\\f\\r","e":"😀 é"}',
+    '{"a":true,"b":false,"c":null,"d":{},"e":[]}',
+    '"plain"',
+    '42',
+    ' { "spaced" : [ 1 , 2 ] } ',
+  ];
+  const unsafe: [string, string][] = [
+    ['int64-max', '{"id":9223372036854775807}'],
+    ['MAX_SAFE+2', '[9007199254740993]'],
+    ['MAX_SAFE+1', '[9007199254740992]'],
+    ['17 digits', '[12345678901234567]'],
+    ['1e400', '[1e400]'],
+    ['1E2', '[1E2]'],
+    ['1e2', '[1e2]'],
+    ['1.5e-10', '[1.5e-10]'],
+    ['-0', '[-0]'],
+    ['1.0', '[1.0]'],
+    ['1.2300', '[1.2300]'],
+    ['0.1000000000000000055', '[0.1000000000000000055]'],
+    ['0.0000001 (prints as 1e-7)', '[0.0000001]'],
+    ['17 significant digits', '[0.12345678901234567]'],
+    ['\\u escape', '["caf\\u00e9"]'],
+    ['\\u escape in key', '{"\\u0061":1}'],
+    ['\\/ escape', '["a\\/b"]'],
+    ['lone surrogate', '["\ud800"]'],
+    ['duplicate key', '{"a":1,"b":2,"a":3}'],
+    ['duplicate key in nested object', '[{"x":{"k":1,"k":2}}]'],
+    ['integer-like key', '{"b":1,"1":2}'],
+  ];
+
+  it.each(safe)('안전한 입력은 빠른 경로를 써야 함: %s', (input) => {
+    expect(canUseNativeRoundTrip(input)).toBe(true);
+  });
+
+  it.each(unsafe)('%s 가 있으면 빠른 경로를 쓰지 않아야 함', (_, input) => {
+    expect(canUseNativeRoundTrip(input)).toBe(false);
+  });
+
+  it('키가 많은 객체(Set 비교)에서도 중복 키를 찾아야 함', () => {
+    const keys = Array.from({ length: 40 }, (_, i) => `"k${i}":${i}`);
+    expect(canUseNativeRoundTrip(`{${keys.join(',')}}`)).toBe(true);
+    expect(canUseNativeRoundTrip(`{${keys.join(',')},"k3":0}`)).toBe(false);
+    expect(canUseNativeRoundTrip(`{${keys.join(',')},"k39":0}`)).toBe(false);
+  });
+
+  it('다른 객체에 같은 키가 있는 것은 중복이 아님', () => {
+    expect(canUseNativeRoundTrip('[{"a":1},{"a":2},{"b":{"a":3}}]')).toBe(true);
+    expect(canUseNativeRoundTrip('{"a":{"a":{"a":1}}}')).toBe(true);
+  });
+
+  it.each(safe)(
+    '빠른 경로 결과는 JSON.stringify(JSON.parse()) 와 바이트 단위로 같아야 함: %s',
+    (input) => {
+      const value = JSON.parse(input);
+      expect(minifyJson(input).result).toBe(JSON.stringify(value));
+      for (const indent of [2, 4, 'tab'] as const) {
+        expect(formatJson(input, indent).result).toBe(
+          JSON.stringify(value, null, indent === 'tab' ? '\t' : indent)
+        );
+      }
+    }
+  );
+
+  it('빠른 경로가 불가능한 입력도 원문을 유지해야 함', () => {
+    for (const [, input] of unsafe) {
+      const minified = minifyJson(input).result;
+      expect(minified).toBe(input);
+      expect(minifyJson(formatJson(input).result).result).toBe(input);
+      expect(minifyJson(formatJson(input, 'tab').result).result).toBe(input);
+    }
+    expect(formatJson('{"a":1,"b":2,"a":3}').result).toBe('{\n  "a": 1,\n  "b": 2,\n  "a": 3\n}');
+    expect(formatJson('{"b":1,"1":2}').result).toBe('{\n  "b": 1,\n  "1": 2\n}');
+  });
+
+  it('sortKeys 빠른 경로도 무손실 경로와 같은 순서여야 함 (__proto__ 포함)', () => {
+    const input = '{"b":{"z":1,"__proto__":{"y":2,"x":3}},"a":[{"d":4,"c":5}],"B":6}';
+    expect(canUseNativeRoundTrip(input)).toBe(true);
+    // the same document with a -0 at the end goes through the lossless path
+    const lossless = input.replace('"B":6', '"B":-0');
+    expect(canUseNativeRoundTrip(lossless)).toBe(false);
+    const fast = minifyJson(input, { sortKeys: true }).result;
+    expect(fast).toBe('{"B":6,"a":[{"c":5,"d":4}],"b":{"__proto__":{"x":3,"y":2},"z":1}}');
+    expect(minifyJson(lossless, { sortKeys: true }).result).toBe(fast.replace('"B":6', '"B":-0'));
+    expect(formatJson(lossless, 2, { sortKeys: true }).result).toBe(
+      formatJson(input, 2, { sortKeys: true }).result.replace('"B": 6', '"B": -0')
+    );
+  });
+});
+
+describe('무손실 경로 레이아웃', () => {
+  // deterministic pseudo-random documents
+  function makeRandom(seed: number) {
+    let state = seed;
+    const next = () => {
+      state = (state * 1103515245 + 12345) & 0x7fffffff;
+      return state / 0x7fffffff;
+    };
+    const build = (depth: number): unknown => {
+      const r = next();
+      if (depth > 3 || r < 0.3) {
+        const pick = Math.floor(next() * 6);
+        return [1, -2.5, 'str', true, null, '😀"\\'][pick];
+      }
+      if (r < 0.6) return Array.from({ length: Math.floor(next() * 4) }, () => build(depth + 1));
+      const obj: Record<string, unknown> = {};
+      for (let i = Math.floor(next() * 4); i > 0; i--)
+        obj[`k${Math.floor(next() * 9)}`] = build(depth + 1);
+      return obj;
+    };
+    // random whitespace between tokens of the compact text
+    const spaced = (text: string) =>
+      text.replace(/("(?:[^"\\]|\\.)*")|([{}[\],:])/g, (m) => (next() < 0.5 ? ` ${m}\n\t` : m));
+    return { build, spaced };
+  }
+
+  it('JSON.stringify와 같은 레이아웃이어야 함 (무작위 문서, -0 으로 무손실 경로 강제)', () => {
+    for (let seed = 1; seed <= 200; seed++) {
+      const { build, spaced } = makeRandom(seed);
+      const value = build(0);
+      const input = spaced(JSON.stringify([value, 0]).replace(/,0\]$/, ',-0]'));
+      expect(canUseNativeRoundTrip(input)).toBe(false);
+      for (const indent of [2, 4, 'tab'] as const) {
+        const space = indent === 'tab' ? '\t' : indent;
+        const expected = JSON.stringify([value, 0], null, space).replace(/0\n\]$/, '-0\n]');
+        expect(formatJson(input, indent).result).toBe(expected);
+      }
+      expect(minifyJson(input).result).toBe(JSON.stringify([value, 0]).replace(/,0\]$/, ',-0]'));
+    }
+  });
+
+  it('긴 문자열의 서로게이트 쌍, U+FEFF, 고립 서로게이트를 청크 경계에서도 유지해야 함', () => {
+    // long enough to cross several 16K output chunks at odd offsets
+    const emoji = 'a😀\ufeff'.repeat(20000);
+    const input = `{"s":"${emoji}","n":1.0,"t":"\\u0041"}`;
+    expect(formatJson(input).result).toBe(
+      `{\n  "s": "${emoji}",\n  "n": 1.0,\n  "t": "\\u0041"\n}`
+    );
+    expect(minifyJson(` ${input} `).result).toBe(input);
+    // a pair whose high half is exactly the last unit of the first 16K chunk
+    const pretty = `[\n  "${'x'.repeat(16378)}😀",\n  1.0\n]`;
+    expect(pretty.indexOf('😀')).toBe(16383);
+    expect(formatJson(`["${'x'.repeat(16378)}😀",1.0]`).result).toBe(pretty);
+    const compact = `["${'x'.repeat(16381)}😀",1.0]`;
+    expect(compact.indexOf('😀')).toBe(16383);
+    expect(minifyJson(`["${'x'.repeat(16381)}😀", 1.0]`).result).toBe(compact);
+    // U+FEFF as the first unit of the second chunk must not be dropped as a BOM
+    const bom = `["${'x'.repeat(16379)}\ufeff",1.0]`;
+    expect(formatJson(bom).result.indexOf('\ufeff')).toBe(16384);
+    expect(minifyJson(formatJson(bom).result).result).toBe(bom);
+    const lone = `["${'x'.repeat(16383)}\ud83d", "\udc00", 1.0]`;
+    expect(formatJson(lone).result).toBe(
+      `[\n  "${'x'.repeat(16383)}\ud83d",\n  "\udc00",\n  1.0\n]`
+    );
+    expect(minifyJson(lone, { sortKeys: true }).result).toBe(lone.replace(/, /g, ','));
   });
 });
