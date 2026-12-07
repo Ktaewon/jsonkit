@@ -5,6 +5,7 @@ import { routing } from '@/i18n/routing';
 import {
   getCookie,
   getUnprefixedPathname,
+  LOCALES,
   normalizeSearch,
   resolveLocaleRouting,
 } from '../locale-routing';
@@ -62,6 +63,22 @@ const HEADERS: Array<Record<string, string>> = [
   { 'x-forwarded-host': 'www.jsonkit.org' },
 ];
 
+const X_DEFAULT_RE = /^<([^>]*)>; rel="alternate"; hreflang="x-default"$/;
+const EN_RE = /^<([^>]*)>; rel="alternate"; hreflang="en"$/;
+
+/**
+ * Splits a Link header into the hreflang alternates and the x-default URL. The edge
+ * deliberately differs from next-intl only in x-default (`/en/...` instead of the locale-less
+ * path, see getAlternateLinks), so the alternates are compared as-is and x-default separately.
+ */
+function splitLink(link: string | undefined) {
+  if (link === undefined) return { alternates: undefined, xDefault: undefined, en: undefined };
+  const entries = link.split(', ');
+  const xDefault = entries.map((e) => e.match(X_DEFAULT_RE)?.[1]).find(Boolean);
+  const en = entries.map((e) => e.match(EN_RE)?.[1]).find(Boolean);
+  return { alternates: entries.filter((e) => !X_DEFAULT_RE.test(e)), xDefault, en };
+}
+
 function viaNextIntl(url: string, headers: Record<string, string>) {
   const res = nextIntl(new NextRequest(url, { headers }));
   const redirect = res.headers.get('location');
@@ -95,10 +112,51 @@ describe('resolveLocaleRouting는 next-intl 미들웨어와 같은 결과를 내
     it(path, () => {
       for (const headers of HEADERS) {
         const url = `http://localhost:8787${path}`;
-        expect(viaEdge(url, headers), JSON.stringify(headers)).toEqual(viaNextIntl(url, headers));
+        const label = JSON.stringify(headers);
+        const edge = viaEdge(url, headers);
+        const intl = viaNextIntl(url, headers);
+        const edgeLink = splitLink(edge.link);
+        const intlLink = splitLink(intl.link);
+        expect({ ...edge, link: edgeLink.alternates }, label).toEqual({
+          ...intl,
+          link: intlLink.alternates,
+        });
+        if (intl.link !== undefined) {
+          // next-intl: locale-less path; edge: the default-locale page (same as the en entry)
+          expect(edgeLink.en, label).toBeDefined();
+          expect(edgeLink.xDefault, label).toBe(edgeLink.en);
+          const en = new URL(edgeLink.en!);
+          const intlXDefault = new URL(getUnprefixedPathname(en.pathname), en);
+          expect(intlLink.xDefault, label).toBe(intlXDefault.toString());
+        }
       }
     });
   }
+
+  it('x-default는 기본 로케일 페이지를 가리켜야 함 (metadata.ts와 같은 값)', () => {
+    const link = (path: string) => {
+      const result = resolveLocaleRouting({
+        url: new URL(`https://jsonkit.org${path}`),
+        cookie: null,
+        acceptLanguage: null,
+        host: 'jsonkit.org',
+      });
+      if (result.type !== 'next') throw new Error(`unexpected ${result.type}`);
+      return result.link;
+    };
+    expect(link('/ko')).toContain(
+      '<https://jsonkit.org/en>; rel="alternate"; hreflang="x-default"'
+    );
+    expect(link('/en')).toContain(
+      '<https://jsonkit.org/en>; rel="alternate"; hreflang="x-default"'
+    );
+    const nested = link('/ja/blog/json-diff-comparison');
+    expect(nested).toContain(
+      '<https://jsonkit.org/en/blog/json-diff-comparison>; rel="alternate"; hreflang="x-default"'
+    );
+    expect(nested).not.toContain('<https://jsonkit.org/blog/json-diff-comparison>');
+    expect(nested.split(', ')).toHaveLength(LOCALES.length + 1);
+  });
 
   it('잘못된 퍼센트 인코딩은 Next로 넘겨야 함', () => {
     const result = resolveLocaleRouting({
