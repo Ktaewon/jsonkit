@@ -6,10 +6,14 @@
 // and above all never loads the Next server (~10 MB of JS to evaluate on a cold isolate,
 // 100+ ms CPU), which used to happen for every 404.
 //
+// Before that, www.<canonical host> and http:// requests on the production host get a
+// 301/308 to https://<canonical host> (all paths and methods).
+//
 // Everything else (non-GET/HEAD, /_next/*, preview mode, server actions, unknown RSC
 // segments, URLs Next normalizes with a 308, invalid encodings) goes to OpenNext unchanged.
 // The responses mirror what OpenNext's cache interception + the next-intl proxy return; the
 // manifest is generated from the OpenNext cache by scripts/build-edge-manifest.mjs.
+import { BASE_URL } from '../constants';
 import { normalizeSearch, resolveLocaleRouting } from './locale-routing';
 
 type Asset = [file: string, etag: string];
@@ -59,7 +63,45 @@ export function matchesProxy(pathname: string): boolean {
   );
 }
 
-export function createEdgeHandler(manifest: EdgeManifest) {
+const DEFAULT_CANONICAL_HOST = 'jsonkit.org';
+
+/**
+ * Production host the site is served from, taken from NEXT_PUBLIC_BASE_URL. Anything that is
+ * not a plain https public host (unset, invalid, http, a port, localhost, an IP, a
+ * *.workers.dev preview, a www. host) falls back to jsonkit.org, so a preview build can never
+ * make the Worker redirect its own host to https or away from itself.
+ */
+export function getCanonicalHost(baseUrl: string | undefined): string {
+  try {
+    const url = new URL(baseUrl ?? '');
+    const host = url.hostname.toLowerCase();
+    if (
+      url.protocol === 'https:' &&
+      !url.port &&
+      host.includes('.') &&
+      !host.startsWith('www.') &&
+      !host.endsWith('.workers.dev') &&
+      !host.startsWith('[') &&
+      !/^[\d.]+$/.test(host)
+    ) {
+      return host;
+    }
+  } catch {
+    // invalid URL → default
+  }
+  return DEFAULT_CANONICAL_HOST;
+}
+
+export interface EdgeHandlerOptions {
+  /** Defaults to BASE_URL (NEXT_PUBLIC_BASE_URL, else https://jsonkit.org). */
+  baseUrl?: string;
+}
+
+export function createEdgeHandler(manifest: EdgeManifest, options: EdgeHandlerOptions = {}) {
+  const canonicalHost = getCanonicalHost(options.baseUrl ?? BASE_URL);
+  const canonicalOrigin = `https://${canonicalHost}`;
+  const wwwHost = `www.${canonicalHost}`;
+
   const configHeaders = manifest.configHeaders.map((rule) => ({
     regex: new RegExp(rule.regex),
     headers: rule.headers,
@@ -88,9 +130,21 @@ export function createEdgeHandler(manifest: EdgeManifest) {
     fallback: Fallback
   ): Promise<Response> {
     const method = request.method;
-    if (method !== 'GET' && method !== 'HEAD') return fallback();
     const url = new URL(request.url);
-    const { pathname } = url;
+    const { pathname, hostname } = url;
+    const isProductionHost = hostname === canonicalHost || hostname === wwwHost;
+
+    // Host canonicalization, before anything else (also /api, /_next, assets, POST):
+    // www.<host> and http:// → https://<host>, same path and raw query string.
+    // 308 keeps the method and body for non-GET/HEAD. Other hosts (localhost, workers.dev) as is.
+    if (isProductionHost && (hostname === wwwHost || url.protocol === 'http:')) {
+      return new Response(null, {
+        status: method === 'GET' || method === 'HEAD' ? 301 : 308,
+        headers: { location: canonicalOrigin + pathname + url.search },
+      });
+    }
+
+    if (method !== 'GET' && method !== 'HEAD') return fallback();
     const reqHeaders = request.headers;
 
     if (
@@ -135,12 +189,15 @@ export function createEdgeHandler(manifest: EdgeManifest) {
       if (locale.type === 'passthrough') return fallback();
       if (locale.setCookie) headers.set('set-cookie', locale.setCookie);
       if (locale.type === 'redirect') {
-        // Next turns same-origin redirect URLs into relative ones
-        const location = locale.location.startsWith(`${url.origin}/`)
-          ? locale.location.slice(url.origin.length)
-          : locale.location;
-        headers.set('location', location);
-        return new Response(null, { status: 307, headers });
+        // Unlike next-intl (307 + relative Location): a permanent redirect with an absolute
+        // Location on the canonical origin (the request's own origin on other hosts), with the
+        // query string exactly as sent. The target depends on Accept-Language / NEXT_LOCALE,
+        // so it must not be cached for other visitors.
+        const target = new URL(locale.location);
+        const origin = isProductionHost ? canonicalOrigin : url.origin;
+        headers.set('location', origin + target.pathname + url.search);
+        headers.set('cache-control', NO_STORE_CACHE_CONTROL);
+        return new Response(null, { status: 301, headers });
       }
       headers.set('link', locale.link);
     }

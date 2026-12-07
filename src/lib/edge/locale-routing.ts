@@ -4,7 +4,8 @@
 // app's routing config, so the Worker can answer redirects and add the locale headers
 // without going through OpenNext + the Next proxy on every request. It uses the same
 // negotiation libraries as next-intl. src/lib/edge/__tests__/locale-routing.test.ts runs
-// both implementations on the same requests and expects identical results.
+// both implementations on the same requests and expects identical results, except for the
+// x-default entry of the `Link` header (see getAlternateLinks).
 //
 // Only the options this app uses are supported (localePrefix 'always', no domains, no
 // pathnames, default cookie, detection and alternate links); anything else throws at
@@ -24,7 +25,7 @@ if (config.localePrefix !== undefined && config.localePrefix !== 'always') {
 }
 
 export const LOCALES: readonly string[] = routing.locales;
-export const DEFAULT_LOCALE: string = routing.defaultLocale;
+export const DEFAULT_LOCALE: string = routing.defaultLocale; // also the x-default alternate
 export const LOCALE_COOKIE = 'NEXT_LOCALE';
 
 // next-intl sorts by length to work around formatjs/formatjs#4469
@@ -173,7 +174,15 @@ export function resolveLocaleRouting(input: LocaleRoutingInput): LocaleRoutingRe
   return { type: 'next', locale, setCookie, link: getAlternateLinks(input) };
 }
 
-/** Same value as next-intl's `Link` response header (hreflang alternates + x-default). */
+/**
+ * next-intl's `Link` response header (hreflang alternates + x-default), except x-default:
+ * next-intl points it at the locale-less path (`/beautify`), which only redirects. Here it is
+ * the default-locale page (`/en/beautify`, home → `/en`), the same value as the
+ * `<link rel="alternate" hreflang="x-default">` tags from src/lib/seo/metadata.ts, so search
+ * engines don't pick the redirecting URL as canonical. Only this Worker fast path changes:
+ * src/proxy.ts (OpenNext fallback, Docker, `next dev`) still sends next-intl's own header, but
+ * prerendered pages are always answered here and never reach that fallback.
+ */
 function getAlternateLinks(input: LocaleRoutingInput): string {
   const base = new URL(input.url);
   const host = input.forwardedHost ?? input.host;
@@ -191,7 +200,9 @@ function getAlternateLinks(input: LocaleRoutingInput): string {
   const links = LOCALES.map((locale) =>
     entry(pathname === '/' ? `/${locale}` : `/${locale}${pathname}`, locale)
   );
-  links.push(entry(pathname, 'x-default'));
+  links.push(
+    entry(pathname === '/' ? `/${DEFAULT_LOCALE}` : `/${DEFAULT_LOCALE}${pathname}`, 'x-default')
+  );
   return links.join(', ');
 }
 
